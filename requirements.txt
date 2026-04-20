@@ -1,0 +1,4 @@
+# Requirements for Distance-Vector router
+# No external Python packages are required by the current codebase.
+# Add any needed packages below, one per line, for example:
+# scapy==2.4.5
