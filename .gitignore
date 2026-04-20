@@ -1,0 +1,36 @@
+__pycache__/
+
+# Distribution / packaging
+build/
+
+
+# Virtual environments
+.env
+.venv/
+env/
+venv/
+
+# Unit test / coverage
+.pytest_cache/
+.cache/
+
+# mypy
+.mypy_cache/
+
+# IDEs and editors
+.vscode/
+
+
+# Logs and temp files
+*.log
+*.tmp
+*~
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Docker-related
+# ignore local env files and override compose files
+.env
+docker-compose.override.yml
+
