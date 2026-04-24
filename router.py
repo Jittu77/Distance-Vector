@@ -19,6 +19,12 @@ ROUTE_TIMEOUT = float(os.getenv("ROUTE_TIMEOUT", "15"))
 TABLE_LOG_INTERVAL = float(os.getenv("TABLE_LOG_INTERVAL", "10"))
 INTERFACE_SCAN_INTERVAL = float(os.getenv("INTERFACE_SCAN_INTERVAL", "5"))
 SOCKET_TIMEOUT = 1.0
+STRICT_NEIGHBOR_CHECK = os.getenv("STRICT_NEIGHBOR_CHECK", "0").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 
 MY_IP = os.getenv("MY_IP", "").strip()
 ROUTER_NAME = os.getenv("ROUTER_ID", socket.gethostname())
@@ -54,25 +60,51 @@ neighbor_state: Dict[str, NeighborState] = {}
 routing_table: Dict[str, RouteEntry] = {}
 installed_routes: Dict[str, str] = {}
 
-
 def log(message: str) -> None:
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{timestamp}] {ROUTER_NAME}: {message}", flush=True)
-
 
 def normalize_subnet(value: str) -> Optional[str]:
     try:
         return str(ipaddress.ip_network(value, strict=False))
     except ValueError:
         return None
-
-
+    
 def normalize_ip(value: str) -> Optional[str]:
     try:
         return str(ipaddress.ip_address(value))
     except ValueError:
         return None
 
+
+def discover_direct_interface_info() -> Dict[str, tuple[str, str]]:
+    completed = subprocess.run(
+        ["ip", "-o", "-4", "addr", "show", "scope", "global"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        log(f"Unable to discover interfaces: {completed.stderr.strip() or completed.stdout.strip()}")
+        return {}
+
+    interface_info: Dict[str, tuple[str, str]] = {}
+    pattern = re.compile(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+/\d+)")
+    for line in completed.stdout.splitlines():
+        match = pattern.match(line.strip())
+        if not match:
+            continue
+
+        interface_name = match.group(1).split("@", 1)[0]
+        if interface_name == "lo":
+            continue
+
+        interface = ipaddress.ip_interface(match.group(2))
+        subnet = str(interface.network)
+        source_ip = str(interface.ip)
+        interface_info[subnet] = (interface_name, source_ip)
+
+    return interface_info
 
 def discover_direct_subnets() -> Set[str]:
     if DIRECT_SUBNETS_OVERRIDE:
@@ -82,36 +114,40 @@ def discover_direct_subnets() -> Set[str]:
             if (subnet := normalize_subnet(item.strip()))
         }
         return discovered
+    return set(discover_direct_interface_info())
 
-    completed = subprocess.run(
-        ["ip", "-o", "-4", "addr", "show", "scope", "global"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if completed.returncode != 0:
-        log(f"Unable to discover interfaces: {completed.stderr.strip() or completed.stdout.strip()}")
-        return set()
 
-    subnets: Set[str] = set()
-    pattern = re.compile(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+/\d+)")
-    for line in completed.stdout.splitlines():
-        match = pattern.match(line.strip())
-        if not match:
+def ip_in_any_subnet(ip_value: str, subnets: Set[str]) -> bool:
+    normalized = normalize_ip(ip_value)
+    if normalized is None:
+        return False
+
+    ip_obj = ipaddress.ip_address(normalized)
+    for subnet in subnets:
+        try:
+            if ip_obj in ipaddress.ip_network(subnet, strict=False):
+                return True
+        except ValueError:
             continue
-        interface_name = match.group(1).split("@", 1)[0]
-        if interface_name == "lo":
-            continue
-        network = ipaddress.ip_interface(match.group(2)).network
-        subnets.add(str(network))
-    return subnets
+    return False
 
+
+def current_direct_subnets_snapshot() -> Set[str]:
+    if DIRECT_SUBNETS_OVERRIDE:
+        with LOCK:
+            return set(direct_subnets)
+
+    live_interface_subnets = set(discover_direct_interface_info())
+    if live_interface_subnets:
+        return live_interface_subnets
+
+    with LOCK:
+        return set(direct_subnets)
 
 def format_route(entry: RouteEntry) -> str:
     if entry.direct:
         return f"distance={entry.distance} direct"
     return f"distance={entry.distance} via={entry.next_hop}"
-
 
 def better_candidate(
     candidate: RouteEntry,
@@ -133,7 +169,7 @@ def better_candidate(
 
 
 def run_ip_route(arguments: list[str]) -> bool:
-    completed = subprocess.run(
+    completed = subprocess.run(  #ip route replace 10.0.2.0/24 via 10.0.1.2
         ["ip", "route", *arguments],
         capture_output=True,
         text=True,
@@ -145,17 +181,53 @@ def run_ip_route(arguments: list[str]) -> bool:
     stderr = completed.stderr.strip()
     stdout = completed.stdout.strip()
     details = stderr or stdout or "unknown error"
-    log(f"ip route {' '.join(arguments)} failed: {details}")
+    log(f"ip route {' '.join(arguments)} failed: {details}") 
     return False
 
+
+def discover_kernel_direct_route_interfaces() -> Dict[str, str]:
+    completed = subprocess.run(
+        ["ip", "-o", "-4", "route", "show"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        log(f"Unable to read kernel routes: {completed.stderr.strip() or completed.stdout.strip()}")
+        return {}
+
+    direct_routes: Dict[str, str] = {}
+    for line in completed.stdout.splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+
+        subnet = normalize_subnet(parts[0])
+        if subnet is None:
+            continue
+        if "via" in parts or "dev" not in parts:
+            continue
+
+        try:
+            interface_name = parts[parts.index("dev") + 1]
+        except (ValueError, IndexError):
+            continue
+
+        direct_routes[subnet] = interface_name
+
+    return direct_routes
 
 def sync_kernel_routes_locked() -> bool:
     global installed_routes
 
+    interface_info = discover_direct_interface_info()
+    interface_subnets = set(interface_info)
+    kernel_direct_routes = discover_kernel_direct_route_interfaces()
+
     desired_routes = {
         subnet: entry.next_hop
         for subnet, entry in routing_table.items()
-        if not entry.direct and entry.next_hop and entry.distance < MAX_DISTANCE
+        if not entry.direct and entry.next_hop and entry.distance < MAX_DISTANCE and subnet not in interface_subnets
     }
     changed = False
 
@@ -172,6 +244,12 @@ def sync_kernel_routes_locked() -> bool:
             continue
         if run_ip_route(["replace", subnet, "via", next_hop]):
             installed_routes[subnet] = next_hop
+            changed = True
+
+    for subnet, (interface_name, source_ip) in interface_info.items():
+        if kernel_direct_routes.get(subnet) == interface_name:
+            continue
+        if run_ip_route(["replace", subnet, "dev", interface_name, "src", source_ip]):
             changed = True
 
     return changed
@@ -267,6 +345,9 @@ def build_packet_for_neighbor(neighbor_ip: str, sender_ip: str) -> bytes:
 
 
 def send_update_to_neighbor(neighbor_ip: str) -> None:
+    if not ip_in_any_subnet(neighbor_ip, current_direct_subnets_snapshot()):
+        return
+
     udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         udp_socket.settimeout(SOCKET_TIMEOUT)
@@ -345,7 +426,10 @@ def listen_for_updates() -> None:
             if sender_ip is None:
                 continue
 
-            if CONFIGURED_NEIGHBORS and sender_ip not in CONFIGURED_NEIGHBORS and address[0] not in CONFIGURED_NEIGHBORS:
+            if not ip_in_any_subnet(sender_ip, current_direct_subnets_snapshot()):
+                continue
+
+            if STRICT_NEIGHBOR_CHECK and CONFIGURED_NEIGHBORS and sender_ip not in CONFIGURED_NEIGHBORS and address[0] not in CONFIGURED_NEIGHBORS:
                 log(f"Ignoring update from unexpected neighbor {sender_ip}")
                 continue
 
